@@ -10,6 +10,8 @@ LoRaModule::LoRaModule() {
     _codingRateDenominator = LORA_CODING_RATE;
     _txPower = LORA_POWER;
     _crcEnabled = true;
+    _backoffTime = 0;
+    _cadRetries = 0;
 }
 
 LoRaModule::~LoRaModule() {
@@ -107,6 +109,9 @@ bool LoRaModule::sendData(const uint8_t* data, uint8_t length) {
     // 设置负载长度
     writeRegister(REG_PAYLOAD_LENGTH, length);
     
+    // 配置DIO0为发送完成中断
+    configureDIO0ForTX();
+    
     // 进入发送模式
     writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_TX);
     
@@ -127,6 +132,208 @@ bool LoRaModule::sendData(const uint8_t* data, uint8_t length) {
     standby();
     
     return true;
+}
+
+// ==================== CAD功能实现 ====================
+
+bool LoRaModule::sendDataWithCAD(const uint8_t* data, uint8_t length, 
+                                    uint32_t timeout, uint8_t maxRetries) {
+    uint32_t startTime = millis();
+    uint8_t retries = 0;
+    
+    Serial.println("Starting CAD-based transmission...");
+    
+    while (retries < maxRetries) {
+        // 检查超时
+        if (millis() - startTime > timeout) {
+            Serial.println("CAD transmission timeout!");
+            return false;
+        }
+        
+        // 检测信道是否空闲
+        Serial.print("Checking channel (attempt ");
+        Serial.print(retries + 1);
+        Serial.print(")... ");
+        
+        if (isChannelFree(1000)) {
+            Serial.println("Channel is FREE");
+            
+            // 信道空闲，发送数据
+            Serial.println("Transmitting data...");
+            bool success = sendData(data, length);
+            
+            if (success) {
+                Serial.println("Transmission successful!");
+                _cadRetries = retries;
+                return true;
+            } else {
+                Serial.println("Transmission failed, retrying...");
+            }
+        } else {
+            Serial.println("Channel is BUSY");
+            
+            // 信道忙，等待一段时间后重试
+            uint32_t backoff = calculateBackoffTime(retries);
+            Serial.print("Waiting ");
+            Serial.print(backoff);
+            Serial.println("ms before retry...");
+            delay(backoff);
+        }
+        
+        retries++;
+    }
+    
+    Serial.println("Max retries reached, transmission failed!");
+    return false;
+}
+
+bool LoRaModule::sendPacketWithCAD(const LoRaPacket& packet, 
+                                      uint32_t timeout, uint8_t maxRetries) {
+    // 创建数据包副本以便修改
+    LoRaPacket txPacket = packet;
+    
+    // 计算校验和
+    txPacket.checksum = calculatePacketChecksum(txPacket);
+    
+    // 发送数据包（带CAD检测）
+    return sendDataWithCAD((const uint8_t*)&txPacket, sizeof(LoRaPacket), 
+                            timeout, maxRetries);
+}
+
+bool LoRaModule::startCAD() {
+    // 等待模块空闲
+    while (isBusy()) {
+        delay(1);
+    }
+    
+    // 进入待机模式
+    standby();
+    
+    // 清除CAD相关的中断标志
+    clearCADFlags();
+    
+    // 配置DIO0为CAD完成中断
+    configureDIO0ForCAD();
+    
+    // 进入CAD模式
+    writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_CAD);
+    
+    return true;
+}
+
+bool LoRaModule::isCADDone() {
+    // 检查CAD完成中断标志
+    uint8_t irqFlags = readRegister(REG_IRQ_FLAGS);
+    return (irqFlags & IRQ_CAD_DONE_MASK) != 0;
+}
+
+bool LoRaModule::isChannelDetected() {
+    // 检查信道检测中断标志
+    uint8_t irqFlags = readRegister(REG_IRQ_FLAGS);
+    return (irqFlags & IRQ_CAD_DETECTED_MASK) != 0;
+}
+
+bool LoRaModule::waitCADComplete(uint32_t timeout) {
+    uint32_t startTime = millis();
+    
+    while (!isCADDone()) {
+        if (millis() - startTime > timeout) {
+            Serial.println("CAD timeout!");
+            return false;
+        }
+        delay(1);
+    }
+    
+    return true;
+}
+
+bool LoRaModule::isChannelFree(uint32_t timeout) {
+    // 启动CAD检测
+    startCAD();
+    
+    // 等待CAD完成
+    if (!waitCADComplete(timeout)) {
+        // CAD超时，假设信道忙
+        Serial.println("CAD timeout, assuming channel busy");
+        return false;
+    }
+    
+    // 检查是否检测到信道活动
+    bool detected = isChannelDetected();
+    
+    // 清除中断标志
+    clearCADFlags();
+    
+    // 返回待机模式
+    standby();
+    
+    // 如果检测到信号，信道忙；否则信道空闲
+    return !detected;
+}
+
+uint8_t LoRaModule::getModemStatus() {
+    return readRegister(REG_MODEM_STAT);
+}
+
+bool LoRaModule::isSignalDetected() {
+    uint8_t status = getModemStatus();
+    return (status & MODEM_STAT_SIGNAL_DETECTED) != 0;
+}
+
+bool LoRaModule::isSignalSynced() {
+    uint8_t status = getModemStatus();
+    return (status & MODEM_STAT_SIGNAL_SYNCED) != 0;
+}
+
+// ==================== CAD辅助函数 ====================
+
+void LoRaModule::clearCADFlags() {
+    // 清除CAD相关的中断标志
+    writeRegister(REG_IRQ_FLAGS, IRQ_CAD_DONE_MASK | IRQ_CAD_DETECTED_MASK);
+}
+
+void LoRaModule::configureDIO0ForCAD() {
+    // 配置DIO0映射：CAD完成（00）
+    uint8_t dioMapping = readRegister(REG_DIO_MAPPING_1);
+    dioMapping &= ~0xC0;  // 清除DIO0映射位
+    dioMapping |= 0x00;   // 设置为CAD完成
+    writeRegister(REG_DIO_MAPPING_1, dioMapping);
+}
+
+void LoRaModule::configureDIO0ForTX() {
+    // 配置DIO0映射：TX完成（01）
+    uint8_t dioMapping = readRegister(REG_DIO_MAPPING_1);
+    dioMapping &= ~0xC0;  // 清除DIO0映射位
+    dioMapping |= 0x40;   // 设置为TX完成
+    writeRegister(REG_DIO_MAPPING_1, dioMapping);
+}
+
+uint32_t LoRaModule::calculateBackoffTime(uint8_t retryCount) {
+    // 指数退避算法
+    // 基础延迟：100ms
+    // 最大延迟：根据扩频因子和带宽计算的空中时间的倍数
+    
+    // 简化版：100ms * 2^retryCount，最大2000ms
+    uint32_t baseDelay = 100;
+    uint32_t maxDelay = 2000;
+    
+    uint32_t delay = baseDelay * (1 << retryCount);
+    
+    // 添加随机抖动（±20%）
+    int jitter = random(-delay / 5, delay / 5);
+    delay += jitter;
+    
+    // 确保不小于最小值
+    if (delay < baseDelay) {
+        delay = baseDelay;
+    }
+    
+    // 确保不超过最大值
+    if (delay > maxDelay) {
+        delay = maxDelay;
+    }
+    
+    return delay;
 }
 
 void LoRaModule::setFrequency(float frequency) {

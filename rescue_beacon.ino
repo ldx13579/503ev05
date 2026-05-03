@@ -273,7 +273,26 @@ void sendLoRaPacket(bool isEmergency) {
     Serial.printf("Location: %.6f, %.6f\n", packet.latitude, packet.longitude);
     Serial.printf("Battery: %dmV\n", packet.battery_voltage);
     
-    if (lora.sendPacket(packet)) {
+    bool sendSuccess = false;
+    
+    // 紧急模式下使用CAD检测以避免碰撞
+    if (isEmergency) {
+        Serial.println("Using CAD (Channel Activity Detection) for emergency packet...");
+        // 紧急模式下使用CAD，更多重试次数
+        sendSuccess = lora.sendPacketWithCAD(packet, 10000, 5);
+    } else {
+        // 正常模式下也可以选择使用CAD
+        Serial.println("Using CAD for reliable transmission...");
+        sendSuccess = lora.sendPacketWithCAD(packet, 5000, 3);
+        
+        // 如果CAD发送失败，回退到普通发送
+        if (!sendSuccess) {
+            Serial.println("CAD send failed, falling back to normal send...");
+            sendSuccess = lora.sendPacket(packet);
+        }
+    }
+    
+    if (sendSuccess) {
         Serial.println("LoRa packet sent successfully!");
     } else {
         Serial.println("Failed to send LoRa packet!");
